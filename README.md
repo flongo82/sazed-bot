@@ -237,10 +237,16 @@ Messages on the WebSocket:
   after processing it: from then on, retries and failures are the agent's business, and a slow
   or broken item never holds up the queue here.
 - The "agent not connected" notice the Worker sends for a queued message is deleted from the
-  chat when that message is acknowledged (or right after it is sent, if the ack came first). The
-  agent knows nothing about it: the Worker keeps the notice's message id next to the queued item.
-  Telegram lets bots delete their messages for 48 hours only, so after a longer absence the
-  notice stays.
+  chat when that message is acknowledged (or right after it is sent, if the ack came first). An
+  album, which Telegram delivers as one message per photo, gets a single notice, deleted with
+  the ack of its last photo. The agent knows nothing about notices: the Worker keeps each
+  notice's message id next to the queued items it speaks for.
+- Telegram lets bots delete their messages for 48 hours only. When a notice is 47 hours old
+  (`NOTICE_RENEW_SECONDS`) and a message it speaks for is still queued, a Durable Object alarm
+  replaces all the notices in that chat with a single new one, sent without sound and deleted in
+  turn with the ack of the last message it speaks for. If the agent is connected by then, the
+  old notices are just deleted. If Telegram refuses the new notice, the old ones stay and the
+  alarm tries again a few minutes later.
 - An item that was not acknowledged is delivered again on the next connection, so the agent
   must skip the `update_id`s it has already recorded.
 - `/start` is answered by the Worker itself; everything else goes to the agent.

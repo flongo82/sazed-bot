@@ -40,9 +40,14 @@ npx wrangler tail                  # log in tempo reale del Worker pubblicato
   Ogni volta che un elemento lascia la coda (ack o risposta di riserva a `/stato`) si richiama
   `pump()`, altrimenti il posto liberato resta vuoto.
 - Niente letture dell'intera coda: si legge solo ciò che serve, con un limite (la finestra,
-  oppure i comandi di stato scaduti uno alla volta, dalla colonna `status_deadline`). Dopo ogni
-  attesa di rete (`await` verso Telegram) lo stato si rilegge dalla coda: nel frattempo possono
-  arrivare ack e messaggi.
+  oppure i comandi di stato scaduti uno alla volta, dalla colonna `status_deadline`, oppure gli
+  avvisi da rinnovare cento alla volta). Dopo ogni attesa di rete (`await` verso Telegram) lo
+  stato si rilegge dalla coda: nel frattempo possono arrivare ack e messaggi.
+- Un avviso "agente non collegato" può parlare di più messaggi (le foto di un album, un
+  rinnovo): si toglie dalla chat solo quando nessun messaggio in coda lo nomina più
+  (`noticeInUse`). Telegram lascia cancellare i messaggi del bot solo per 48 ore: un avviso con
+  messaggi ancora in coda si rinnova a 47 ore (`NOTICE_RENEW_SECONDS`), e quelli della chat
+  diventano uno solo.
 - Un messaggio va scritto nella coda PRIMA di rispondere 200 a Telegram, ed esce dalla coda
   solo con l'ack dell'agente: non cambiare quest'ordine, è ciò che garantisce di non perdere nulla.
 - Il repository è pubblico: niente che permetta di raggiungere un'istanza (nome del Worker,

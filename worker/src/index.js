@@ -11,8 +11,9 @@
 //
 // Ogni messaggio dell'utente autorizzato viene salvato nella coda del Durable Object
 // "Inbox" PRIMA di rispondere 200 a Telegram. Se l'agente è collegato il messaggio gli
-// viene spinto subito; altrimenti resta in coda e l'utente riceve un avviso, che il Worker
-// toglie dalla chat quando l'agente prende in carico il messaggio.
+// viene spinto subito; altrimenti resta in coda e l'utente riceve un avviso (uno per album), che
+// il Worker toglie dalla chat quando l'agente prende in carico il messaggio. Telegram lascia
+// cancellare i propri messaggi solo per 48 ore: prima, gli avvisi ancora in chat si rinnovano.
 // Un elemento esce dalla coda solo quando l'agente conferma di averlo registrato al sicuro (ack).
 // Gli elementi partono verso l'agente da una sola strada (Inbox.pump): dopo il suo hello, in
 // ordine di arrivo, con al massimo AGENT_WINDOW elementi in attesa di ack.
@@ -108,13 +109,20 @@ async function handleTelegram(request, env, ctx) {
   // Se la scrittura fallisce, l'eccezione produce un 500 e Telegram riprova.
   const result = await inbox.enqueue(update);
 
-  if (result.added && !result.agentOnline && msg) {
+  // L'avviso lo decide la coda: agente scollegato, e non già mandato per un'altra foto dell'album.
+  if (result.notice) {
     notify(ctx, env, msg, () => {
       const { t, hello, name } = voice(env, from);
       return `${hello}, ${agentText(t, result, name)}: ${t.queued}. ${t.pending(result.pending)}`;
-    }, (sent) => inbox.noticeSent(update.update_id, msg.chat.id, sent.message_id));
+    }, (sent) => inbox.noticeSent(update.update_id, msg.chat.id, sent.message_id, msg.media_group_id ?? null));
   }
   return new Response("ok");
+}
+
+// L'avviso che rinnova quelli di una chat prima che Telegram non lasci più cancellarli.
+function renewalText(env, from, status) {
+  const { t, hello, name } = voice(env, from);
+  return `${hello}, ${agentText(t, status, name)}: ${t.stillQueued}. ${t.pending(status.pending)}`;
 }
 
 // Testi e nomi per chi scrive. Il nome dell'utente arriva da Telegram con ogni messaggio:
@@ -185,12 +193,19 @@ async function deleteNotice(env, chatId, messageId) {
   await telegram(env, "deleteMessage", { chat_id: chatId, message_id: messageId });
 }
 
+// Più avvisi insieme (al massimo 100, il limite di Telegram); quelli che non ci sono più si saltano.
+async function deleteNotices(env, chatId, messageIds) {
+  await telegram(env, "deleteMessages", { chat_id: chatId, message_ids: messageIds });
+}
+
 async function reply(env, msg, text) {
-  return telegram(env, "sendMessage", {
-    chat_id: msg.chat.id,
-    text,
+  return send(env, msg.chat.id, text, {
     reply_parameters: { message_id: msg.message_id, allow_sending_without_reply: true },
   });
+}
+
+async function send(env, chatId, text, options = {}) {
+  return telegram(env, "sendMessage", { chat_id: chatId, text, ...options });
 }
 
 const TELEGRAM_TIMEOUT_MS = 10_000;
@@ -309,7 +324,9 @@ export class Inbox extends DurableObject {
         payload         TEXT    NOT NULL,
         status_deadline INTEGER,
         notice_chat     INTEGER,
-        notice_id       INTEGER
+        notice_id       INTEGER,
+        notice_at       INTEGER,
+        media_group     TEXT
       );
       CREATE TABLE IF NOT EXISTS meta (
         key   TEXT PRIMARY KEY,
@@ -317,15 +334,26 @@ export class Inbox extends DurableObject {
       );
     `);
     // status_deadline: per un comando di stato passato all'agente, quando risponde il Worker se
-    // l'agente non lo ha confermato; vuoto per tutto il resto. notice_chat e notice_id: l'avviso
-    // "agente non collegato" mandato per questo messaggio, da togliere all'ack. Le code di prima
-    // non hanno queste colonne.
+    // l'agente non lo ha confermato; vuoto per tutto il resto. notice_chat, notice_id e
+    // notice_at: l'avviso "agente non collegato" che parla di questo messaggio e quando è
+    // partito; lo stesso avviso può valere per più messaggi (un album, un rinnovo) e si toglie
+    // all'ack dell'ultimo. notice_chat senza notice_id: avviso in partenza. media_group: l'album
+    // di cui il messaggio fa parte. Le code di prima non hanno queste colonne.
     const columns = this.sql.exec("PRAGMA table_info(queue)").toArray().map((c) => c.name);
-    for (const column of ["status_deadline", "notice_chat", "notice_id"]) {
-      if (!columns.includes(column)) this.sql.exec(`ALTER TABLE queue ADD COLUMN ${column} INTEGER`);
+    for (const [column, type] of [["status_deadline", "INTEGER"], ["notice_chat", "INTEGER"],
+      ["notice_id", "INTEGER"], ["notice_at", "INTEGER"], ["media_group", "TEXT"]]) {
+      if (!columns.includes(column)) this.sql.exec(`ALTER TABLE queue ADD COLUMN ${column} ${type}`);
     }
-    this.sql.exec(`CREATE INDEX IF NOT EXISTS queue_status_deadline ON queue (status_deadline)
-                   WHERE status_deadline IS NOT NULL`);
+    this.sql.exec(`
+      CREATE INDEX IF NOT EXISTS queue_status_deadline ON queue (status_deadline)
+        WHERE status_deadline IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS queue_notice ON queue (notice_chat, notice_id)
+        WHERE notice_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS queue_notice_at ON queue (notice_at)
+        WHERE notice_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS queue_media_group ON queue (media_group)
+        WHERE media_group IS NOT NULL;
+    `);
     // L'agente manda "ping" ogni ~30 s: la risposta automatica non risveglia
     // l'oggetto e ne registra l'orario, usato per capire se l'agente è vivo.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -384,20 +412,53 @@ export class Inbox extends DurableObject {
     return (Number.isFinite(s) && s > 0 ? s : 15) * 1000;
   }
 
+  // L'età a cui un avviso con il suo messaggio ancora in coda si rinnova: 47 ore, un'ora prima
+  // che Telegram non lasci più cancellarlo (meno nei test).
+  noticeRenewMs() {
+    const s = Number(this.env.NOTICE_RENEW_SECONDS);
+    return (Number.isFinite(s) && s > 0 ? s : 47 * 3600) * 1000;
+  }
+
+  // Se Telegram non accetta l'avviso nuovo si riprova dopo un decimo di quell'età, al più cinque
+  // minuti: nell'ora che resta, una dozzina di tentativi.
+  noticeRetryMs() {
+    return Math.min(this.noticeRenewMs() / 10, 5 * 60_000);
+  }
+
   // RPC chiamato dal Worker per ogni messaggio dell'utente. Con statusGrace (un comando di
   // stato passato all'agente) programma l'allarme che controlla se l'agente lo ha confermato.
+  // notice: il Worker deve mandare l'avviso "agente non collegato" (poi noticeSent).
   async enqueue(update, { statusGrace = false } = {}) {
     const payload = JSON.stringify(update);
     const agentOnline = this.isAgentOnline();
     // Telegram può riconsegnare lo stesso aggiornamento: in quel caso non facciamo nulla.
     const already = this.sql.exec("SELECT id FROM queue WHERE update_id = ?", update.update_id).toArray();
     const added = already.length === 0;
+    let notice = false;
 
     if (added) {
       const deadline = statusGrace ? Date.now() + this.statusGraceMs() : null;
+      const msg = update.message ?? update.edited_message;
+      const group = msg?.media_group_id ?? null;
+      // Un album arriva come tanti messaggi, uno per foto, quasi insieme: l'avviso parte con la
+      // prima foto e vale per tutte. Le altre prendono il suo, anche se sta ancora partendo
+      // (notice_chat senza notice_id: lo completerà noticeSent).
+      let shared = { notice_chat: null, notice_id: null, notice_at: null };
+      if (msg && !agentOnline) {
+        const sibling = group === null ? undefined : this.sql.exec(
+          "SELECT notice_chat, notice_id, notice_at FROM queue WHERE media_group = ? AND notice_chat IS NOT NULL LIMIT 1",
+          group).toArray()[0];
+        if (sibling) {
+          shared = sibling;
+        } else {
+          notice = true;
+          shared.notice_chat = msg.chat.id;
+        }
+      }
       this.sql.exec(
-        "INSERT INTO queue (update_id, received_at, payload, status_deadline) VALUES (?, ?, ?, ?)",
-        update.update_id, Date.now(), payload, deadline
+        `INSERT INTO queue (update_id, received_at, payload, status_deadline, media_group, notice_chat, notice_id, notice_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        update.update_id, Date.now(), payload, deadline, group, shared.notice_chat, shared.notice_id, shared.notice_at
       );
       // Parte subito se l'agente è pronto e ha posto nella finestra, anche se la connessione
       // sembra inattiva; altrimenti partirà dopo i precedenti. Intanto resta comunque in coda.
@@ -405,7 +466,7 @@ export class Inbox extends DurableObject {
       if (ws) this.pump(ws);
       if (deadline !== null) await this.scheduleAlarm(deadline);
     }
-    return { added, agentOnline, lastSeen: this.lastSeenAt(), pending: this.pendingCount() };
+    return { added, notice, agentOnline, lastSeen: this.lastSeenAt(), pending: this.pendingCount() };
   }
 
   // L'unica strada da cui gli elementi partono verso l'agente: dopo il suo hello, in ordine di
@@ -451,6 +512,7 @@ export class Inbox extends DurableObject {
   // dall'agente non riceve la risposta di riserva. Resta un caso: se l'ack arriva proprio mentre
   // parte la risposta a quel comando, rispondono tutti e due (meglio una risposta in più che
   // nessuna). Ogni comando tolto libera un posto nella finestra: alla fine riparte la consegna.
+  // Lo stesso allarme rinnova gli avvisi vicini alle 48 ore (renewNotices).
   async alarm() {
     try {
       for (;;) {
@@ -465,24 +527,95 @@ export class Inbox extends DurableObject {
         if (!sent.ok) throw new Error(`risposta di riserva non inviata: ${sent.description}`);
         this.sql.exec("DELETE FROM queue WHERE id = ?", row.id);
       }
-      const next = this.sql.exec("SELECT MIN(status_deadline) AS at FROM queue").one().at;
-      if (next !== null) await this.ctx.storage.setAlarm(next);
+      const renewed = await this.renewNotices();
+      const status = this.sql.exec("SELECT MIN(status_deadline) AS at FROM queue").one().at;
+      // Un rinnovo non riuscito si riprova fra poco, non subito: l'avviso è già scaduto.
+      const notices = renewed ? this.nextRenewal() : Date.now() + this.noticeRetryMs();
+      const next = [status, notices].filter((at) => at !== null);
+      if (next.length) await this.ctx.storage.setAlarm(Math.min(...next));
     } finally {
       const ws = this.currentSocket();
       if (ws) this.pump(ws);
     }
   }
 
-  // RPC: l'avviso "agente non collegato" mandato per un messaggio in coda. Si annota, per
-  // toglierlo dalla chat quando l'agente conferma il messaggio; se l'agente lo ha già
-  // confermato mentre l'avviso partiva, si toglie subito.
-  async noticeSent(updateId, chatId, messageId) {
-    const row = this.sql.exec("SELECT id FROM queue WHERE update_id = ?", updateId).toArray()[0];
-    if (row) {
-      this.sql.exec("UPDATE queue SET notice_chat = ?, notice_id = ? WHERE id = ?", chatId, messageId, row.id);
+  // Quando va rinnovato l'avviso più vecchio ancora in chat; null se non ce ne sono.
+  nextRenewal() {
+    const oldest = this.sql.exec("SELECT MIN(notice_at) AS at FROM queue WHERE notice_id IS NOT NULL").one().at;
+    return oldest === null ? null : oldest + this.noticeRenewMs();
+  }
+
+  // Un avviso parla ancora di qualche messaggio in coda.
+  noticeInUse(chatId, messageId) {
+    return this.sql.exec("SELECT 1 FROM queue WHERE notice_chat = ? AND notice_id = ? LIMIT 1",
+      chatId, messageId).toArray().length > 0;
+  }
+
+  // RPC: l'avviso "agente non collegato" mandato per un messaggio in coda (group: il suo album).
+  // Si annota sul messaggio e sulle altre foto dell'album che lo aspettano, per toglierlo dalla
+  // chat quando l'agente le avrà confermate tutte, o per rinnovarlo prima delle 48 ore. Se
+  // l'agente le ha già confermate mentre l'avviso partiva, si toglie subito.
+  async noticeSent(updateId, chatId, messageId, group = null) {
+    const now = Date.now();
+    this.sql.exec(
+      `UPDATE queue SET notice_chat = ?, notice_id = ?, notice_at = ?
+       WHERE update_id = ? OR (media_group = ? AND notice_chat = ? AND notice_id IS NULL)`,
+      chatId, messageId, now, updateId, group, chatId);
+    if (this.noticeInUse(chatId, messageId)) {
+      await this.scheduleAlarm(now + this.noticeRenewMs());
     } else {
       await deleteNotice(this.env, chatId, messageId);
     }
+  }
+
+  // Telegram lascia cancellare a un bot i propri messaggi solo per 48 ore. Quando un avviso si
+  // avvicina a quel limite con un suo messaggio ancora in coda, tutti gli avvisi di quella chat
+  // diventano uno solo, nuovo e senza suono, che sparirà con l'ack dell'ultimo messaggio di cui
+  // parla. Se l'agente è collegato gli avvisi si tolgono e basta: i messaggi stanno arrivando a
+  // lui. Restituisce false se Telegram non ha accettato l'avviso nuovo: i vecchi restano dove
+  // sono, e si riprova.
+  async renewNotices() {
+    for (;;) {
+      const due = this.sql.exec(
+        "SELECT notice_chat FROM queue WHERE notice_id IS NOT NULL AND notice_at <= ? LIMIT 1",
+        Date.now() - this.noticeRenewMs()
+      ).toArray()[0];
+      if (!due) return true;
+      const chat = due.notice_chat;
+      let fresh = null;
+      if (!this.isAgentOnline()) {
+        const last = this.sql.exec(
+          "SELECT payload FROM queue WHERE notice_chat = ? AND notice_id IS NOT NULL ORDER BY id DESC LIMIT 1", chat
+        ).one();
+        const update = JSON.parse(last.payload);
+        const from = (update.message ?? update.edited_message).from;
+        const status = { agentOnline: false, lastSeen: this.lastSeenAt(), pending: this.pendingCount() };
+        const sent = await send(this.env, chat, renewalText(this.env, from, status), { disable_notification: true });
+        if (!sent.ok) return false;
+        fresh = sent.result.message_id;
+      }
+      await this.replaceNotices(chat, fresh);
+    }
+  }
+
+  // Gli avvisi di una chat lasciano il posto a fresh (null: a nessuno) e spariscono, cento alla
+  // volta. La coda si rilegge dopo ogni attesa di Telegram: nel frattempo l'agente può aver
+  // confermato messaggi, anche l'ultimo di cui parla fresh, che allora si toglie subito.
+  async replaceNotices(chat, fresh) {
+    const at = fresh === null ? null : Date.now();
+    for (;;) {
+      const old = this.sql.exec(
+        `SELECT DISTINCT notice_id AS id FROM queue
+         WHERE notice_chat = ? AND notice_id IS NOT NULL AND notice_id IS NOT ? LIMIT 100`,
+        chat, fresh).toArray().map((r) => r.id);
+      if (!old.length) break;
+      this.sql.exec(
+        `UPDATE queue SET notice_chat = ?, notice_id = ?, notice_at = ?
+         WHERE notice_chat = ? AND notice_id IN (${old.map(() => "?").join(",")})`,
+        fresh === null ? null : chat, fresh, at, chat, ...old);
+      await deleteNotices(this.env, chat, old);
+    }
+    if (fresh !== null && !this.noticeInUse(chat, fresh)) await deleteNotice(this.env, chat, fresh);
   }
 
   // RPC per /start e il comando di stato.
@@ -542,8 +675,8 @@ export class Inbox extends DurableObject {
       ws.serializeAttachment({ ...att, lastSeen: now, ready: true, cursor: 0, caughtUp: false });
       this.pump(ws);
     } else if (data.type === "ack" && Number.isInteger(data.id)) {
-      // Solo ora l'elemento esce dalla coda: l'agente lo ha registrato al sicuro. Con lui se ne
-      // va l'avviso mandato all'utente, se c'era: la promessa è mantenuta.
+      // Solo ora l'elemento esce dalla coda: l'agente lo ha registrato al sicuro. Con l'ultimo
+      // messaggio di cui parla se ne va l'avviso mandato all'utente: la promessa è mantenuta.
       const notice = this.sql.exec("SELECT notice_chat, notice_id FROM queue WHERE id = ? AND notice_id IS NOT NULL",
         data.id).toArray()[0];
       this.sql.exec("DELETE FROM queue WHERE id = ?", data.id);
@@ -553,7 +686,9 @@ export class Inbox extends DurableObject {
         console.warn("conferma all'agente non inviata:", err?.message ?? err);
       }
       this.pump(ws);
-      if (notice) await deleteNotice(this.env, notice.notice_chat, notice.notice_id);
+      if (notice && !this.noticeInUse(notice.notice_chat, notice.notice_id)) {
+        await deleteNotice(this.env, notice.notice_chat, notice.notice_id);
+      }
     }
   }
 

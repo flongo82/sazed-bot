@@ -58,15 +58,16 @@ const MOCK = `http://127.0.0.1:${mock.address().port}`;
 const persist = mkdtempSync(join(tmpdir(), "sazed-bot-test-"));
 let fresh; // archivio nuovo per la fase 4
 let delivery; // archivio nuovo per la fase 5
+let renewal; // archivio nuovo per la fase 6
 let dev;
 let devLog = ""; // uscita di wrangler dev, per cercarvi errori del Worker
 
-async function startWorker(allowedUser, language = "auto", dir = persist) {
+async function startWorker(allowedUser, language = "auto", dir = persist, more = {}) {
   const vars = {
     WEBHOOK_SECRET: SECRET, AGENT_TOKEN, TELEGRAM_BOT_TOKEN: "TESTTOKEN",
     ALLOWED_USER_ID: allowedUser, TELEGRAM_API_BASE: MOCK, AGENT_TIMEOUT_SECONDS: "3", BOT_NAME,
     AGENT_STATUS_GRACE_SECONDS: "1", AGENT_WINDOW: "3",
-    LANGUAGE: language,
+    LANGUAGE: language, ...more,
   };
   // Il modello di configurazione, non quella personale: il test non dipende da configure.sh.
   const args = ["wrangler", "dev", "--config", "wrangler.example.jsonc",
@@ -112,11 +113,13 @@ function check(name, cond, extra = "") {
   if (!cond) failures++;
 }
 
-// lang = lingua dell'app Telegram del mittente (language_code).
-function makeUpdate(text, { from = USER, updateId, chat = { id: from, type: "private" }, lang = "it" } = {}) {
+// lang = lingua dell'app Telegram del mittente (language_code); group = l'album (media_group_id).
+function makeUpdate(text, { from = USER, updateId, chat = { id: from, type: "private" }, lang = "it", group } = {}) {
   const id = updateId ?? nextUpdateId++;
   const sender = { id: from, first_name: FIRST_NAME, language_code: lang };
-  return { update_id: id, message: { message_id: id, date: 0, from: sender, chat, text } };
+  const message = { message_id: id, date: 0, from: sender, chat, text };
+  if (group) message.media_group_id = group;
+  return { update_id: id, message };
 }
 
 // La pressione di un pulsante: da un messaggio del bot in una chat, o da un messaggio inline.
@@ -630,6 +633,44 @@ try {
   failing.clear();
   ws.close();
 
+  // Un album arriva come un messaggio per foto, quasi insieme: un solo avviso, anche per le foto
+  // arrivate mentre parte o dopo, e sparisce con l'ack dell'ultima.
+  await sleep(3500);
+  n = calls.length;
+  replyDelay = 500;
+  const album = [0, 1, 2].map(() => makeUpdate("", { group: "album-1" }));
+  await Promise.all(album.slice(0, 2).map((u) => post(u)));
+  await sleep(800); // l'avviso è partito e annotato
+  replyDelay = 0;
+  await post(album[2]);
+  await sleep(300);
+  const albumNotices = calls.slice(n).filter((x) => x.method === "sendMessage");
+  check("un album riceve un solo avviso, anche per le foto arrivate mentre parte o dopo",
+    albumNotices.length === 1 && album.some((u) => albumNotices[0].body.reply_parameters?.message_id === u.message.message_id),
+    JSON.stringify(albumNotices.map((x) => x.body)));
+  ws = await connectAgent();
+  ws.send(JSON.stringify({ type: "hello" }));
+  await waitFor(ws, (m) => m.type === "backlog_end");
+  const photos = updatesIn(ws);
+  // Ultima a essere confermata, la foto arrivata mentre l'avviso partiva: anche lei lo deve tenere.
+  const notified = album.find((u) => albumNotices[0]?.body.reply_parameters?.message_id === u.message.message_id);
+  const meanwhile = album.slice(0, 2).find((u) => u !== notified);
+  const ackOrder = [album[2], notified, meanwhile].map((u) => photos.find((m) => m.update.update_id === u?.update_id));
+  for (const m of ackOrder.slice(0, 2)) {
+    ws.send(JSON.stringify({ type: "ack", id: m?.id }));
+    await waitFor(ws, (a) => a.type === "acked" && a.id === m?.id);
+  }
+  await sleep(300);
+  const albumDeleted = () => calls.slice(n).filter((x) => x.method === "deleteMessage" &&
+    x.body.message_id === albumNotices[0]?.result.message_id);
+  const keptUntilLast = albumDeleted().length === 0;
+  ws.send(JSON.stringify({ type: "ack", id: ackOrder[2]?.id }));
+  const goneWithLast = await until(() => albumDeleted().length === 1);
+  check("l'avviso dell'album resta fino all'ack dell'ultima foto, poi sparisce",
+    photos.length === 3 && ackOrder.every(Boolean) && keptUntilLast && goneWithLast,
+    JSON.stringify({ photos: photos.length, keptUntilLast, goneWithLast }));
+  ws.close();
+
   failing.add("setWebhook");
   let s = await setup();
   check("/setup con setWebhook rifiutato da Telegram → errore, non un successo",
@@ -651,6 +692,110 @@ try {
     s.body.webhookInfo?.result?.url === `${BASE}/telegram`, JSON.stringify(s));
   await stopWorker();
 
+  // Telegram lascia cancellare a un bot i propri messaggi solo per 48 ore: gli avvisi ancora in
+  // chat si rinnovano prima. Nel test dopo 3 secondi (NOTICE_RENEW_SECONDS).
+  console.log("Fase 6: avvisi rinnovati prima delle 48 ore, archivio nuovo");
+  renewal = mkdtempSync(join(tmpdir(), "sazed-bot-test-"));
+  await startWorker(String(USER), "auto", renewal, { NOTICE_RENEW_SECONDS: "3" });
+  // I rinnovi: messaggi del bot che non rispondono a nessun messaggio dell'utente.
+  const renewals = (since) => calls.slice(since).filter((x) => x.method === "sendMessage" && !x.body.reply_parameters);
+  const removed = (since) => calls.slice(since).filter((x) => x.method === "deleteMessages")
+    .flatMap((x) => x.body.message_ids).sort((a, b) => a - b);
+  const idsOf = (list) => list.map((x) => x.result.message_id).sort((a, b) => a - b);
+  const stillQueued = (pending) => `Ciao ${FIRST_NAME}, l'agente ${BOT_NAME} non si è mai collegato finora: ` +
+    `i tuoi messaggi sono ancora in coda e li elaborerà appena si collega. Messaggi da processare: ${pending}.`;
+
+  n = calls.length;
+  const waiting = [makeUpdate("prima"), makeUpdate("seconda")];
+  for (const u of waiting) await post(u);
+  await sleep(300);
+  const firstNotices = calls.slice(n).filter((x) => x.method === "sendMessage");
+  await until(() => renewals(n).length > 0, 5000);
+  await sleep(300);
+  let renewed = renewals(n);
+  check("un avviso vicino alle 48 ore si rinnova: un solo avviso nuovo, senza suono, al posto di tutti quelli della chat",
+    firstNotices.length === 2 && renewed.length === 1 && renewed[0].body.text === stillQueued(2) &&
+    renewed[0].body.disable_notification === true &&
+    JSON.stringify(removed(n)) === JSON.stringify(idsOf(firstNotices)),
+    JSON.stringify({ first: firstNotices.length, renewed: renewed.map((x) => x.body), removed: removed(n) }));
+
+  // Un messaggio arrivato dopo il rinnovo ha il suo avviso, che al rinnovo successivo entra nel nuovo.
+  n = calls.length;
+  const latecomer = makeUpdate("terza");
+  await post(latecomer);
+  await sleep(300);
+  const thirdNotice = calls.slice(n).filter((x) => x.method === "sendMessage");
+  await until(() => renewals(n).length > 0, 5000);
+  await sleep(300);
+  check("al rinnovo successivo, ancora un solo avviso, anche per il messaggio arrivato nel frattempo",
+    thirdNotice.length === 1 && renewals(n).length === 1 && renewals(n)[0].body.text === stillQueued(3) &&
+    JSON.stringify(removed(n)) === JSON.stringify(idsOf([...renewed, ...thirdNotice])),
+    JSON.stringify({ renewed: renewals(n).map((x) => x.body), removed: removed(n) }));
+  renewed = renewals(n);
+
+  // Telegram rifiuta l'avviso nuovo: il vecchio resta e il rinnovo si riprova.
+  n = calls.length;
+  failing.add("sendMessage");
+  await until(() => calls.slice(n).some((x) => x.method === "sendMessage"), 5000);
+  await sleep(700);
+  const attempts = calls.slice(n).filter((x) => x.method === "sendMessage").length;
+  const keptWhileFailing = removed(n).length === 0;
+  failing.clear();
+  const since = calls.length;
+  await until(() => renewals(since).length > 0, 3000);
+  await sleep(300);
+  check("se Telegram rifiuta l'avviso nuovo, il vecchio resta e il rinnovo si riprova",
+    attempts >= 2 && keptWhileFailing && renewals(since).length === 1 &&
+    JSON.stringify(removed(since)) === JSON.stringify(idsOf(renewed)),
+    JSON.stringify({ attempts, keptWhileFailing, renewed: renewals(since).length, removed: removed(since) }));
+  const lastRenewal = renewals(since)[0];
+
+  ws = await connectAgent();
+  ws.send(JSON.stringify({ type: "hello" }));
+  await waitFor(ws, (m) => m.type === "backlog_end");
+  const queuedThree = updatesIn(ws);
+  for (const m of queuedThree.slice(0, 2)) {
+    ws.send(JSON.stringify({ type: "ack", id: m.id }));
+    await waitFor(ws, (a) => a.type === "acked" && a.id === m.id);
+  }
+  await sleep(300);
+  const renewalDeleted = () => calls.slice(since).filter((x) => x.method === "deleteMessage" &&
+    x.body.message_id === lastRenewal?.result.message_id);
+  const keptForLast = renewalDeleted().length === 0;
+  ws.send(JSON.stringify({ type: "ack", id: queuedThree[2]?.id }));
+  const renewalGone = await until(() => renewalDeleted().length === 1);
+  check("l'avviso rinnovato resta fino all'ack dell'ultimo messaggio di cui parla, poi sparisce",
+    queuedThree.length === 3 && keptForLast && renewalGone,
+    JSON.stringify({ queued: queuedThree.length, keptForLast, renewalGone }));
+  ws.close();
+
+  // Agente collegato ma messaggio non ancora confermato: l'avviso vecchio si toglie e basta.
+  await sleep(3500);
+  n = calls.length;
+  const pendingAck = makeUpdate("non ancora confermato");
+  await post(pendingAck);
+  await sleep(300);
+  const pendingNotice = calls.slice(n).filter((x) => x.method === "sendMessage");
+  ws = await connectAgent();
+  const alive = setInterval(() => ws.readyState === 1 && ws.send("ping"), 500);
+  ws.send(JSON.stringify({ type: "hello" }));
+  const unacked = await waitFor(ws, (m) => m.type === "update" && m.update.update_id === pendingAck.update_id);
+  await until(() => removed(n).length > 0, 5000);
+  await sleep(300);
+  const onlyRemoved = pendingNotice.length === 1 && renewals(n).length === 0 &&
+    JSON.stringify(removed(n)) === JSON.stringify(idsOf(pendingNotice));
+  const beforeAck = calls.length;
+  ws.send(JSON.stringify({ type: "ack", id: unacked?.id }));
+  await waitFor(ws, (a) => a.type === "acked" && a.id === unacked?.id);
+  await sleep(500);
+  clearInterval(alive);
+  check("con l'agente collegato l'avviso vecchio si toglie senza uno nuovo, e l'ack non cerca più di toglierlo",
+    onlyRemoved && !calls.slice(beforeAck).some((x) => x.method.startsWith("delete")),
+    JSON.stringify({ onlyRemoved, removed: removed(n), after: calls.slice(beforeAck).map((x) => x.method) }));
+  check("nessun errore del Worker negli avvisi", !/TypeError|Uncaught|SqliteError|SQLITE/.test(devLog), devLog.slice(-800));
+  ws.close();
+  await stopWorker();
+
   // Una copia dello script in una cartella senza segreti: anche se il controllo mancasse, non
   // avrebbe token da inviare né un secrets/ vero da toccare.
   const scratch = mkdtempSync(join(tmpdir(), "sazed-bot-script-"));
@@ -669,6 +814,7 @@ try {
   rmSync(persist, { recursive: true, force: true });
   if (fresh) rmSync(fresh, { recursive: true, force: true });
   if (delivery) rmSync(delivery, { recursive: true, force: true });
+  if (renewal) rmSync(renewal, { recursive: true, force: true });
 }
 
 console.log(failures ? `\n${failures} controlli falliti` : "\nTutti i controlli superati");

@@ -15,6 +15,7 @@ export const MESSAGES = {
     agentNever: (name) => `l'agente ${name} non si è mai collegato finora`,
     agentSilent: (name) => `l'agente ${name} è collegato ma non risponde`,
     queued: "ho messo il messaggio in coda e lo elaborerà appena si collega",
+    stillQueued: "i tuoi messaggi sono ancora in coda e li elaborerà appena si collega",
     pending: (n) => `Messaggi da processare: ${n}.`,
     ago: {
       seconds: "pochi secondi fa",
@@ -36,6 +37,7 @@ export const MESSAGES = {
     agentNever: (name) => `the ${name} agent has never connected so far`,
     agentSilent: (name) => `the ${name} agent is connected but not responding`,
     queued: "your message is queued and will be processed as soon as it connects",
+    stillQueued: "your messages are still queued and will be processed as soon as it connects",
     pending: (n) => `Messages to process: ${n}.`,
     ago: {
       seconds: "a few seconds ago",
