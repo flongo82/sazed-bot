@@ -47,7 +47,10 @@ npx wrangler tail                  # log in tempo reale del Worker pubblicato
   rinnovo): si toglie dalla chat solo quando nessun messaggio in coda lo nomina più
   (`noticeInUse`). Telegram lascia cancellare i messaggi del bot solo per 48 ore: un avviso con
   messaggi ancora in coda si rinnova a 47 ore (`NOTICE_RENEW_SECONDS`), e quelli della chat
-  diventano uno solo.
+  diventano uno solo. Ogni cancellazione passa da `removeNotices`: se Telegram non risponde o ha
+  un problema passeggero l'avviso va in `stale_notices` e l'allarme riprova con attese che
+  raddoppiano (da `noticeRetryMs()` a un'ora), finché valgono le 48 ore; un 400 o un 403 è
+  definitivo. Ogni allarme riprogramma il successivo anche per queste cancellazioni.
 - Un messaggio va scritto nella coda PRIMA di rispondere 200 a Telegram, ed esce dalla coda
   solo con l'ack dell'agente: non cambiare quest'ordine, è ciò che garantisce di non perdere nulla.
 - Il repository è pubblico: niente che permetta di raggiungere un'istanza (nome del Worker,

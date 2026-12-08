@@ -18,13 +18,15 @@ const BOT_NAME = "Custode";
 const FIRST_NAME = "Ada";
 
 // ---------------------------------------------------------------- finto Telegram
-// Risponde come Telegram. I metodi in `failing` falliscono; getWebhookInfo restituisce l'URL
+// Risponde come Telegram. I metodi in `failing` falliscono con un errore passeggero (500), quelli
+// in `rejecting` con un rifiuto (400); getWebhookInfo restituisce l'URL
 // dell'ultimo setWebhook, oppure `foreignWebhook` per simulare un webhook rimasto altrove.
 // Con `replyDelay` sendMessage risponde in ritardo (la chiamata è annotata appena arriva).
 // Ogni messaggio del bot ha il suo message_id, annotato con la chiamata (result).
 const calls = [];
 let botMessageId = 5000;
 const failing = new Set();
+const rejecting = new Set();
 let webhookUrl = "";
 let foreignWebhook = null;
 let replyDelay = 0;
@@ -40,6 +42,11 @@ const mock = http.createServer((req, res) => {
     if (failing.has(method)) {
       res.statusCode = 500;
       res.end(JSON.stringify({ ok: false, error_code: 500, description: "errore finto" }));
+      return;
+    }
+    if (rejecting.has(method)) {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: message can't be deleted" }));
       return;
     }
     if (method === "setWebhook") webhookUrl = params.url;
@@ -699,8 +706,9 @@ try {
   await startWorker(String(USER), "auto", renewal, { NOTICE_RENEW_SECONDS: "3" });
   // I rinnovi: messaggi del bot che non rispondono a nessun messaggio dell'utente.
   const renewals = (since) => calls.slice(since).filter((x) => x.method === "sendMessage" && !x.body.reply_parameters);
-  const removed = (since) => calls.slice(since).filter((x) => x.method === "deleteMessages")
-    .flatMap((x) => x.body.message_ids).sort((a, b) => a - b);
+  // Gli avvisi tolti: uno con deleteMessage, più insieme con deleteMessages.
+  const removed = (since) => calls.slice(since).filter((x) => x.method.startsWith("deleteMessage"))
+    .flatMap((x) => x.body.message_ids ?? [x.body.message_id]).sort((a, b) => a - b);
   const idsOf = (list) => list.map((x) => x.result.message_id).sort((a, b) => a - b);
   const stillQueued = (pending) => `Ciao ${FIRST_NAME}, l'agente ${BOT_NAME} non si è mai collegato finora: ` +
     `i tuoi messaggi sono ancora in coda e li elaborerà appena si collega. Messaggi da processare: ${pending}.`;
@@ -792,6 +800,79 @@ try {
   check("con l'agente collegato l'avviso vecchio si toglie senza uno nuovo, e l'ack non cerca più di toglierlo",
     onlyRemoved && !calls.slice(beforeAck).some((x) => x.method.startsWith("delete")),
     JSON.stringify({ onlyRemoved, removed: removed(n), after: calls.slice(beforeAck).map((x) => x.method) }));
+  ws.close();
+
+  // Telegram non cancella un avviso per un problema passeggero: si riprova, con attese crescenti,
+  // finché sparisce; poi basta.
+  await sleep(3500);
+  n = calls.length;
+  const flaky = makeUpdate("avviso da togliere più tardi");
+  await post(flaky);
+  await sleep(300);
+  const flakyNotice = calls.slice(n).find((x) => x.method === "sendMessage")?.result?.message_id;
+  failing.add("deleteMessage");
+  ws = await connectAgent();
+  ws.send(JSON.stringify({ type: "hello" }));
+  const flakyMsg = await waitFor(ws, (m) => m.type === "update" && m.update.update_id === flaky.update_id);
+  ws.send(JSON.stringify({ type: "ack", id: flakyMsg?.id }));
+  await waitFor(ws, (m) => m.type === "acked" && m.id === flakyMsg?.id);
+  const flakyTries = () => calls.slice(n).filter((x) => x.method === "deleteMessage" && x.body.message_id === flakyNotice);
+  await until(() => flakyTries().length >= 3, 4000);
+  const failedTries = flakyTries().length;
+  failing.clear();
+  const flakyGone = await until(() => flakyTries().some((x) => x.result === true), 6000);
+  const settled = flakyTries().length;
+  await sleep(1500);
+  check("un avviso che Telegram non cancella per un problema passeggero si riprova finché sparisce, poi basta",
+    Boolean(flakyNotice) && failedTries >= 3 && flakyGone && flakyTries().length === settled,
+    JSON.stringify({ flakyNotice, failedTries, flakyGone, settled, after: flakyTries().length }));
+  ws.close();
+
+  // Un rifiuto (avviso già cancellato dall'utente, o troppo vecchio) non si chiede di nuovo.
+  await sleep(3500);
+  n = calls.length;
+  const gone = makeUpdate("avviso già tolto dall'utente");
+  await post(gone);
+  await sleep(300);
+  const goneNotice = calls.slice(n).find((x) => x.method === "sendMessage")?.result?.message_id;
+  rejecting.add("deleteMessage");
+  ws = await connectAgent();
+  ws.send(JSON.stringify({ type: "hello" }));
+  const goneMsg = await waitFor(ws, (m) => m.type === "update" && m.update.update_id === gone.update_id);
+  ws.send(JSON.stringify({ type: "ack", id: goneMsg?.id }));
+  await waitFor(ws, (m) => m.type === "acked" && m.id === goneMsg?.id);
+  await sleep(1500);
+  const goneTries = calls.slice(n).filter((x) => x.method === "deleteMessage" && x.body.message_id === goneNotice).length;
+  rejecting.clear();
+  check("un avviso che Telegram rifiuta di cancellare non si chiede di nuovo",
+    Boolean(goneNotice) && goneTries === 1, JSON.stringify({ goneNotice, goneTries }));
+  ws.close();
+
+  // Anche gli avvisi sostituiti da un rinnovo, se Telegram non li cancella subito, si tolgono dopo.
+  await sleep(3500);
+  n = calls.length;
+  const pair = [makeUpdate("quarta"), makeUpdate("quinta")];
+  for (const u of pair) await post(u);
+  await sleep(300);
+  const pairNotices = idsOf(calls.slice(n).filter((x) => x.method === "sendMessage"));
+  failing.add("deleteMessages");
+  await until(() => renewals(n).length > 0, 5000);
+  const batchTries = () => calls.slice(n).filter((x) => x.method === "deleteMessages" &&
+    JSON.stringify([...x.body.message_ids].sort((a, b) => a - b)) === JSON.stringify(pairNotices));
+  await until(() => batchTries().length >= 2, 3000);
+  const failedBatches = batchTries().length;
+  failing.clear();
+  const pairGone = await until(() => batchTries().some((x) => x.result === true), 5000);
+  check("gli avvisi sostituiti da un rinnovo che Telegram non cancella subito si tolgono più tardi",
+    pairNotices.length === 2 && renewals(n).length === 1 && failedBatches >= 2 && pairGone,
+    JSON.stringify({ pairNotices, renewals: renewals(n).length, failedBatches, pairGone }));
+  ws = await connectAgent();
+  ws.send(JSON.stringify({ type: "hello" }));
+  await waitFor(ws, (m) => m.type === "backlog_end");
+  for (const m of updatesIn(ws)) {
+    ws.send(JSON.stringify({ type: "ack", id: m.id }));
+    await waitFor(ws, (a) => a.type === "acked" && a.id === m.id);
+  }
   check("nessun errore del Worker negli avvisi", !/TypeError|Uncaught|SqliteError|SQLITE/.test(devLog), devLog.slice(-800));
   ws.close();
   await stopWorker();

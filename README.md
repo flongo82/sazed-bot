@@ -247,6 +247,11 @@ Messages on the WebSocket:
   turn with the ack of the last message it speaks for. If the agent is connected by then, the
   old notices are just deleted. If Telegram refuses the new notice, the old ones stay and the
   alarm tries again a few minutes later.
+- A notice that is no longer needed but that Telegram did not delete because of a passing
+  problem (network, timeout, 429, 5xx) goes into the `stale_notices` table, and the alarm asks
+  again, waiting twice as long each time (from a few minutes up to an hour, or as long as a 429
+  asks), until the 48 hours are over. A refusal (400, e.g. the user already deleted it; 403) is
+  final: the notice stays, and the error is only logged.
 - An item that was not acknowledged is delivered again on the next connection, so the agent
   must skip the `update_id`s it has already recorded.
 - `/start` is answered by the Worker itself; everything else goes to the agent.

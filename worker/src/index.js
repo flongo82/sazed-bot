@@ -187,15 +187,21 @@ function relativeTime(t, ts) {
   return t.ago.days(Math.round(h / 24));
 }
 
-// Toglie dalla chat un avviso del Worker. Telegram lo permette entro 48 ore: dopo, o se
-// l'utente l'ha già cancellato, l'avviso resta e l'errore finisce solo nei log.
-async function deleteNotice(env, chatId, messageId) {
-  await telegram(env, "deleteMessage", { chat_id: chatId, message_id: messageId });
+// Toglie dalla chat avvisi del Worker: uno, o più insieme (al massimo 100, il limite di
+// Telegram; quelli che non ci sono più si saltano). Restituisce la risposta di Telegram.
+async function deleteNotices(env, chatId, messageIds) {
+  return messageIds.length === 1
+    ? telegram(env, "deleteMessage", { chat_id: chatId, message_id: messageIds[0] })
+    : telegram(env, "deleteMessages", { chat_id: chatId, message_ids: messageIds });
 }
 
-// Più avvisi insieme (al massimo 100, il limite di Telegram); quelli che non ci sono più si saltano.
-async function deleteNotices(env, chatId, messageIds) {
-  await telegram(env, "deleteMessages", { chat_id: chatId, message_ids: messageIds });
+// Telegram lascia cancellare a un bot i propri messaggi solo per 48 ore.
+const DELETE_WINDOW_MS = 48 * 3600_000;
+
+// Un rifiuto di Telegram è definitivo (400: avviso già cancellato dall'utente o troppo vecchio;
+// 403: bot bloccato); tutto il resto (rete, timeout, 429, 5xx) è passeggero e si riprova.
+function refused(res) {
+  return res.error_code === 400 || res.error_code === 403;
 }
 
 async function reply(env, msg, text) {
@@ -332,7 +338,17 @@ export class Inbox extends DurableObject {
         key   TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS stale_notices (
+        chat_id    INTEGER NOT NULL,
+        message_id INTEGER NOT NULL,
+        sent_at    INTEGER NOT NULL,
+        attempts   INTEGER NOT NULL,
+        next_at    INTEGER NOT NULL,
+        PRIMARY KEY (chat_id, message_id)
+      );
     `);
+    // stale_notices: avvisi che non servono più ma che Telegram non ha cancellato per un problema
+    // passeggero; l'allarme riprova finché Telegram lo permette (DELETE_WINDOW_MS da sent_at).
     // status_deadline: per un comando di stato passato all'agente, quando risponde il Worker se
     // l'agente non lo ha confermato; vuoto per tutto il resto. notice_chat, notice_id e
     // notice_at: l'avviso "agente non collegato" che parla di questo messaggio e quando è
@@ -512,7 +528,8 @@ export class Inbox extends DurableObject {
   // dall'agente non riceve la risposta di riserva. Resta un caso: se l'ack arriva proprio mentre
   // parte la risposta a quel comando, rispondono tutti e due (meglio una risposta in più che
   // nessuna). Ogni comando tolto libera un posto nella finestra: alla fine riparte la consegna.
-  // Lo stesso allarme rinnova gli avvisi vicini alle 48 ore (renewNotices).
+  // Lo stesso allarme rinnova gli avvisi vicini alle 48 ore (renewNotices) e riprova a togliere
+  // quelli che Telegram non ha cancellato (retryStaleNotices).
   async alarm() {
     try {
       for (;;) {
@@ -528,10 +545,12 @@ export class Inbox extends DurableObject {
         this.sql.exec("DELETE FROM queue WHERE id = ?", row.id);
       }
       const renewed = await this.renewNotices();
+      await this.retryStaleNotices();
       const status = this.sql.exec("SELECT MIN(status_deadline) AS at FROM queue").one().at;
       // Un rinnovo non riuscito si riprova fra poco, non subito: l'avviso è già scaduto.
       const notices = renewed ? this.nextRenewal() : Date.now() + this.noticeRetryMs();
-      const next = [status, notices].filter((at) => at !== null);
+      const stale = this.sql.exec("SELECT MIN(next_at) AS at FROM stale_notices").one().at;
+      const next = [status, notices, stale].filter((at) => at !== null);
       if (next.length) await this.ctx.storage.setAlarm(Math.min(...next));
     } finally {
       const ws = this.currentSocket();
@@ -564,7 +583,7 @@ export class Inbox extends DurableObject {
     if (this.noticeInUse(chatId, messageId)) {
       await this.scheduleAlarm(now + this.noticeRenewMs());
     } else {
-      await deleteNotice(this.env, chatId, messageId);
+      await this.removeNotices(chatId, [messageId], now);
     }
   }
 
@@ -604,18 +623,62 @@ export class Inbox extends DurableObject {
   async replaceNotices(chat, fresh) {
     const at = fresh === null ? null : Date.now();
     for (;;) {
-      const old = this.sql.exec(
-        `SELECT DISTINCT notice_id AS id FROM queue
-         WHERE notice_chat = ? AND notice_id IS NOT NULL AND notice_id IS NOT ? LIMIT 100`,
-        chat, fresh).toArray().map((r) => r.id);
-      if (!old.length) break;
+      const rows = this.sql.exec(
+        `SELECT notice_id AS id, MIN(notice_at) AS at FROM queue
+         WHERE notice_chat = ? AND notice_id IS NOT NULL AND notice_id IS NOT ? GROUP BY notice_id LIMIT 100`,
+        chat, fresh).toArray();
+      if (!rows.length) break;
+      const old = rows.map((r) => r.id);
       this.sql.exec(
         `UPDATE queue SET notice_chat = ?, notice_id = ?, notice_at = ?
          WHERE notice_chat = ? AND notice_id IN (${old.map(() => "?").join(",")})`,
         fresh === null ? null : chat, fresh, at, chat, ...old);
-      await deleteNotices(this.env, chat, old);
+      await this.removeNotices(chat, old, Math.min(...rows.map((r) => r.at ?? Date.now())));
     }
-    if (fresh !== null && !this.noticeInUse(chat, fresh)) await deleteNotice(this.env, chat, fresh);
+    if (fresh !== null && !this.noticeInUse(chat, fresh)) await this.removeNotices(chat, [fresh], at);
+  }
+
+  // Toglie dalla chat avvisi che non servono più (sentAt: quando è partito il più vecchio). Se
+  // Telegram non risponde o ha un problema passeggero, gli avvisi passano in stale_notices e
+  // l'allarme riprova, con attese che raddoppiano da noticeRetryMs() fino a un'ora (o quanto chiede
+  // un 429); un rifiuto li lascia dove sono, e l'errore resta solo nei log.
+  async removeNotices(chatId, messageIds, sentAt) {
+    const res = await deleteNotices(this.env, chatId, messageIds);
+    const marks = messageIds.map(() => "?").join(",");
+    if (res.ok || refused(res)) {
+      this.sql.exec(`DELETE FROM stale_notices WHERE chat_id = ? AND message_id IN (${marks})`, chatId, ...messageIds);
+      return;
+    }
+    const now = Date.now();
+    const asked = Number(res.parameters?.retry_after) > 0 ? res.parameters.retry_after * 1000 : 0;
+    for (const id of messageIds) {
+      this.sql.exec(
+        `INSERT INTO stale_notices (chat_id, message_id, sent_at, attempts, next_at) VALUES (?, ?, ?, 0, 0)
+         ON CONFLICT (chat_id, message_id) DO NOTHING`, chatId, id, sentAt);
+    }
+    this.sql.exec(
+      `UPDATE stale_notices SET attempts = attempts + 1, next_at = ? + MAX(?, MIN(?, ? << MIN(attempts, 10)))
+       WHERE chat_id = ? AND message_id IN (${marks})`,
+      now, asked, 3600_000, this.noticeRetryMs(), chatId, ...messageIds);
+    const next = this.sql.exec(`SELECT MIN(next_at) AS at FROM stale_notices WHERE chat_id = ? AND message_id IN (${marks})`,
+      chatId, ...messageIds).one().at;
+    console.warn(`avvisi non tolti (${messageIds.length}): si riprova fra ${Math.round((next - now) / 1000)} s`);
+    await this.scheduleAlarm(next);
+  }
+
+  // Le cancellazioni da riprovare, cento alla volta per chat; quelle oltre le 48 ore non si
+  // chiedono più, perché Telegram le rifiuterebbe.
+  async retryStaleNotices() {
+    const now = Date.now();
+    this.sql.exec("DELETE FROM stale_notices WHERE sent_at <= ?", now - DELETE_WINDOW_MS);
+    for (;;) {
+      const due = this.sql.exec("SELECT chat_id FROM stale_notices WHERE next_at <= ? LIMIT 1", now).toArray()[0];
+      if (!due) return;
+      const rows = this.sql.exec(
+        "SELECT message_id, sent_at FROM stale_notices WHERE chat_id = ? AND next_at <= ? ORDER BY message_id LIMIT 100",
+        due.chat_id, now).toArray();
+      await this.removeNotices(due.chat_id, rows.map((r) => r.message_id), Math.min(...rows.map((r) => r.sent_at)));
+    }
   }
 
   // RPC per /start e il comando di stato.
@@ -677,8 +740,8 @@ export class Inbox extends DurableObject {
     } else if (data.type === "ack" && Number.isInteger(data.id)) {
       // Solo ora l'elemento esce dalla coda: l'agente lo ha registrato al sicuro. Con l'ultimo
       // messaggio di cui parla se ne va l'avviso mandato all'utente: la promessa è mantenuta.
-      const notice = this.sql.exec("SELECT notice_chat, notice_id FROM queue WHERE id = ? AND notice_id IS NOT NULL",
-        data.id).toArray()[0];
+      const notice = this.sql.exec(
+        "SELECT notice_chat, notice_id, notice_at FROM queue WHERE id = ? AND notice_id IS NOT NULL", data.id).toArray()[0];
       this.sql.exec("DELETE FROM queue WHERE id = ?", data.id);
       try {
         ws.send(JSON.stringify({ type: "acked", id: data.id, pending: this.pendingCount() }));
@@ -687,7 +750,7 @@ export class Inbox extends DurableObject {
       }
       this.pump(ws);
       if (notice && !this.noticeInUse(notice.notice_chat, notice.notice_id)) {
-        await deleteNotice(this.env, notice.notice_chat, notice.notice_id);
+        await this.removeNotices(notice.notice_chat, [notice.notice_id], notice.notice_at ?? now);
       }
     }
   }
