@@ -278,7 +278,7 @@ async function handleSetup(request, env, url) {
     { status: ok ? 200 : 502 });
 }
 
-// I comandi del menu (stato e bilancio), con nomi e descrizioni nella lingua dell'utente. Con LANGUAGE
+// I comandi del menu (stato, bilancio e dimentica), con nomi e descrizioni nella lingua dell'utente. Con LANGUAGE
 // "auto" una versione per lingua (Telegram mostra quella dell'app dell'utente, l'inglese per
 // tutte le altre); con una lingua fissa solo quella, togliendo le versioni per lingua
 // registrate in precedenza.
@@ -299,6 +299,7 @@ function menu(t) {
   return [
     { command: t.statusCommand, description: t.statusDescription },
     { command: t.balanceCommand, description: t.balanceDescription },
+    { command: t.forgetCommand, description: t.forgetDescription },
   ];
 }
 

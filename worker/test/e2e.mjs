@@ -214,10 +214,11 @@ try {
     LANGS.every((l) => JSON.stringify(shape(MESSAGES[l])) === JSON.stringify(shape(MESSAGES.it))), LANGS.join(","));
   check("ogni testo di ogni lingua è una stringa piena",
     LANGS.every((l) => texts(MESSAGES[l]).every((s) => typeof s === "string" && s.length > 0 && !s.includes("undefined"))));
+  const MENU = [["statusCommand", "statusDescription"], ["balanceCommand", "balanceDescription"],
+    ["forgetCommand", "forgetDescription"]];
   check("i comandi del menu hanno nomi e descrizioni validi per Telegram in ogni lingua, nomi diversi",
-    LANGS.every((l) => [["statusCommand", "statusDescription"], ["balanceCommand", "balanceDescription"]]
-      .every(([c, d]) => /^[a-z0-9_]{1,32}$/.test(MESSAGES[l][c]) && MESSAGES[l][d].length <= 256) &&
-      MESSAGES[l].statusCommand !== MESSAGES[l].balanceCommand));
+    LANGS.every((l) => MENU.every(([c, d]) => /^[a-z0-9_]{1,32}$/.test(MESSAGES[l][c]) &&
+      MESSAGES[l][d].length <= 256) && new Set(MENU.map(([c]) => MESSAGES[l][c])).size === MENU.length));
   const { it, en } = MESSAGES;
   check("saluto senza nome, se Telegram non lo manda", it.hello() === "Ciao" && en.hello() === "Hi");
   check("tempi relativi, singolare e plurale",
@@ -394,13 +395,15 @@ try {
   const listed = (code) => c.find((x) => x.method === "setMyCommands" && x.body.language_code === code)
     ?.body.commands?.map((cmd) => `${cmd.command}: ${cmd.description}`).join(" | ");
   const EN_MENU = "status: Status of the agent and of the messages to process | " +
-    "balance: How many messages I processed, how many to retry";
+    "balance: How many messages I processed, how many to retry | " +
+    "forget: In reply to a message sent by mistake: as if it never arrived";
   const perLanguage = c.filter((x) => x.method === "setMyCommands" && x.body.language_code)
     .map((x) => x.body.language_code).sort();
-  check("/setup con LANGUAGE auto registra stato e bilancio in ogni lingua del catalogo, inglese come base",
+  check("/setup con LANGUAGE auto registra stato, bilancio e dimentica in ogni lingua del catalogo, inglese come base",
     listed(undefined) === EN_MENU && listed("en") === EN_MENU &&
     listed("it") === "stato: Stato dell'agente e dei messaggi da processare | " +
-      "bilancio: Quanti messaggi ho elaborato, quanti sono da riprovare" &&
+      "bilancio: Quanti messaggi ho elaborato, quanti sono da riprovare | " +
+      "dimentica: In risposta a un messaggio mandato per sbaglio: come se non fosse mai arrivato" &&
     perLanguage.join(",") === LANGS.join(","),
     JSON.stringify(c.filter((x) => x.method === "setMyCommands")));
 
@@ -437,7 +440,7 @@ try {
   const deleted = c.filter((x) => x.method === "deleteMyCommands").map((x) => x.body.language_code).sort();
   check("/setup con LANGUAGE fisso: un solo menu nella lingua scelta, versioni per lingua rimosse",
     r.ok && sets.length === 1 && sets[0].body.language_code === undefined &&
-    sets[0].body.commands?.map((x) => x.command).join(",") === "stato,bilancio" &&
+    sets[0].body.commands?.map((x) => x.command).join(",") === "stato,bilancio,dimentica" &&
     sets[0].body.commands?.[0]?.description === "Stato dell'agente e dei messaggi da processare" &&
     deleted.join(",") === LANGS.join(","),
     JSON.stringify(c));

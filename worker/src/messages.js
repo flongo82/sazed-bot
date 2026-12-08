@@ -1,7 +1,7 @@
 // Testi del bot, una voce per lingua: nessun testo rivolto all'utente sta nel codice, nemmeno
-// i nomi dei comandi del menu (statusCommand e balanceCommand: lettere minuscole, cifre e
-// trattini bassi). Al bilancio risponde sempre l'agente: qui stanno solo nome e descrizione,
-// uguali a quelli del catalogo di sazed-agent.
+// i nomi dei comandi del menu (statusCommand, balanceCommand e forgetCommand: lettere minuscole,
+// cifre e trattini bassi). Al bilancio e a dimentica risponde sempre l'agente: qui stanno solo nome
+// e descrizione, uguali a quelli del catalogo di sazed-agent.
 // Per aggiungere una lingua basta aggiungere qui un blocco con le stesse chiavi: configure.sh
 // e i test la trovano da soli. La lingua si sceglie con LANGUAGE in wrangler.jsonc.
 
@@ -27,6 +27,8 @@ export const MESSAGES = {
     statusDescription: "Stato dell'agente e dei messaggi da processare",
     balanceCommand: "bilancio",
     balanceDescription: "Quanti messaggi ho elaborato, quanti sono da riprovare",
+    forgetCommand: "dimentica",
+    forgetDescription: "In risposta a un messaggio mandato per sbaglio: come se non fosse mai arrivato",
   },
   en: {
     hello: (first) => (first ? `Hi ${first}` : "Hi"),
@@ -49,5 +51,7 @@ export const MESSAGES = {
     statusDescription: "Status of the agent and of the messages to process",
     balanceCommand: "balance",
     balanceDescription: "How many messages I processed, how many to retry",
+    forgetCommand: "forget",
+    forgetDescription: "In reply to a message sent by mistake: as if it never arrived",
   },
 };
